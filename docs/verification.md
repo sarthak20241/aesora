@@ -1,6 +1,6 @@
 # Assignment verification
 
-[Download the narrated demonstration](demo.mp4). It shows sanitized output from a live run against the dedicated **Aesora Demo** Google Calendar. The API and worker ran as separate processes on a local PostgreSQL database. Only the disposable demo events were changed.
+[Download the silent demonstration](demo.mp4). The video shows live HTTP requests and responses against the dedicated **Aesora Demo** Google Calendar. The API and worker ran as separate processes on a local PostgreSQL database. Only the disposable demo events were changed.
 
 ## Live Google Calendar check
 
@@ -10,7 +10,7 @@
 | Aesora creates and deletes a regular event | A single event created through the REST API was visible in Google without a recurrence rule. Deleting it through Aesora returned `204`. |
 | Aesora creates a recurring event | `POST /events` returned `201`. Google returned the weekly rule with an interval of two and three occurrences. Replaying the request returned the same Aesora event ID. |
 | Aesora changes and deletes the series | Google confirmed the edited title and time zone and retained the recurrence rule. Deleting the series returned `204`, then Aesora returned `404` for its local event ID. |
-| Google creates, updates, and deletes an all-day event | The Aesora read endpoints reflected those changes after 4.0 s, 3.5 s, and 3.5 s with `CALENDAR_RECONCILE_SECONDS=3`. No Aesora sync endpoint was called. |
+| Google creates, updates, and deletes an all-day event | The Aesora read endpoints reflected all three changes with `CALENDAR_RECONCILE_SECONDS=3`. The recorded run shows 2.4 s for creation and 3.2 s for deletion. No Aesora sync endpoint was called. |
 | Google creates and edits a series across a worker restart | The initial series import kept the daily recurrence rule. A Google edit made while the worker was stopped appeared in Aesora after it restarted. |
 | PostgreSQL preserves identity | The imported event kept one local row through updates and deletion. The calendar retained an incremental sync token. |
 

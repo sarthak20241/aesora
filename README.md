@@ -2,7 +2,7 @@
 
 FastAPI backend with PostgreSQL, SQLAlchemy, Alembic, and two-way Google Calendar synchronization (including timed, all-day, and native recurring event series).
 
-[Download the narrated demo video](docs/demo.mp4) · [Verification and submission checklist](docs/verification.md)
+[Download the live API demo video](docs/demo.mp4) · [Verification and submission checklist](docs/verification.md)
 
 ## Prerequisites
 
@@ -60,7 +60,7 @@ See [docs/architecture.md](docs/architecture.md) for the full design.
 - **Expected sync delay:**
   - **Aesora → Google → Aesora (outbound CRUD):** Immediate within the HTTP request (PostgreSQL commits only after Google confirms).
   - **Google → Aesora with public `GOOGLE_WEBHOOK_URL`:** A Google push schedules the worker immediately on delivery. End-to-end delay depends on Google delivery, the queue, and the event fetch. See the [Google push delivery limitations](https://developers.google.com/workspace/calendar/api/guides/push#special-considerations).
-  - **Missed notifications or local mode:** Event reconciliation defaults to **15 minutes** (`CALENDAR_RECONCILE_SECONDS=900`). Calendar discovery repeats every **6 hours**. The video uses a 3-second event interval. That live run observed 3.5–4.0 seconds for Google-side changes.
+  - **Missed notifications or local mode:** Event reconciliation defaults to **15 minutes** (`CALENDAR_RECONCILE_SECONDS=900`). Calendar discovery repeats every **6 hours**. The video uses a 3-second event interval and shows a Google-side create and delete reaching Aesora in 2.4 and 3.2 seconds respectively.
 - **Write safety & recovery:**
   - Outbound `POST` / `PATCH` / `DELETE` requests record an `outbound_operations` row before calling Google, use a per-calendar lease, reserve a stable `google_event_id` on creates, support `Idempotency-Key`, send `If-Match` ETag headers on updates/deletes (`409` on `412` conflict with refreshed event state), and are reconciled automatically by the worker if a crash occurs mid-write.
 
