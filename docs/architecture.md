@@ -42,6 +42,20 @@ flowchart LR
 
 FastAPI handles HTTP requests. A separate worker process runs independently of incoming requests and can restart without losing queued work. PostgreSQL is the queue. `LISTEN` and `NOTIFY` wake workers after commit. Workers also scan the durable queue at startup, when reconnecting to PostgreSQL, and on a timer. [PostgreSQL notifications](https://www.postgresql.org/docs/current/sql-notify.html)
 
+## Database schema
+
+| Table | Responsibility |
+| --- | --- |
+| `users` | Aesora profile, stable Google account subject, and encrypted refresh token. |
+| `calendar_connections` | One row per user and Google calendar ID. Holds calendar metadata and the current event sync token. |
+| `events` | Local event UUID, Google event ID, event fields, recurrence rules, ETag, and deletion timestamp. The calendar connection and Google event ID are unique together. |
+| `account_discovery_jobs` | One durable job per user, including requested and completed versions, retry state, and the worker's lease. |
+| `calendar_sync_jobs` | One durable job per calendar connection. Its requested version records new work even while another version is in progress. |
+| `watch_channels` | Google channel ID, verification token, resource ID, state, and expiration. Channels can overlap during renewal. |
+| `outbound_operations` | Durable Google write requests, reserved Google event IDs, optional idempotency keys, and recorded outcomes. |
+
+The [SQLAlchemy models](../app/models.py) define the columns and relationships. [Alembic migrations](../migrations/versions) build or upgrade the schema in order.
+
 ## Google to Aesora
 
 1. **Discover calendars.** After OAuth, commit the user's authorization and an account discovery job together. The worker calls `calendarList.list` with `minAccessRole=owner`, includes hidden owned calendars, and follows every page. Upsert each owned calendar connection and make a first event import due for each new connection. Run discovery periodically on a slower schedule to pick up newly created calendars. Add the `calendar.calendarlist.readonly` scope and ask existing users to reconnect once it is enabled. [Google calendar list API](https://developers.google.com/workspace/calendar/api/v3/reference/calendarList/list)
@@ -74,4 +88,4 @@ Use the same per-calendar lease for inbound sync and outbound writes to prevent 
 5. Add the public HTTPS webhook, registration, and channel renewal. Measure the delay from a live Google edit to a local update and verify recovery when a notification is missed.
 6. Implement authenticated event CRUD and write recovery. Verify duplicate requests, ownership checks, token revocation, and recovery after a partial write.
 
-Google OAuth and token refresh work today. The worker, queue, webhook, and write recovery are planned. Before exposing the app, authenticate user-facing routes and scope them to the signed-in user's calendar connections. Log job IDs, errors, retry counts, and sync latency while keeping tokens and event contents out of operational logs. Alert on growing job age, recurring failures, and watches nearing expiry.
+The API scopes user-facing calendar and event routes to the signed-in user. The worker logs job IDs, retry counts, and processing latency. For a deployed environment, monitor job age, recurring failures, and watches nearing expiry. See [verification](verification.md) for the live Google run and the scope of webhook testing.

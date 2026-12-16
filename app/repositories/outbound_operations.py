@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -45,12 +45,14 @@ def _to_record(row: dict[str, Any]) -> OutboundOperationRecord:
     )
 
 
-async def get_outbound_operation_by_idempotency(
+async def lock_outbound_operation_by_key(
     connection: AsyncConnection,
     *,
     user_id: UUID,
     idempotency_key: str,
 ) -> OutboundOperationRecord | None:
+    key = f"aesora:outbound:{user_id}:{idempotency_key}"
+    await connection.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(key, 0))))
     row = (
         await connection.execute(
             select(*OutboundOperation.__table__.c).where(

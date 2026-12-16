@@ -37,8 +37,6 @@ async def _fetch_events_page(
     params: dict[str, str] = {"singleEvents": "false"}
     if sync_token:
         params["syncToken"] = sync_token
-    else:
-        params["showDeleted"] = "false"
     if page_token:
         params["pageToken"] = page_token
 
@@ -50,15 +48,7 @@ async def _fetch_events_page(
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 410 and sync_token:
             raise _SyncTokenExpiredError from None
-        if exc.response.status_code in (401, 403):
-            raise GoogleCalendarError(
-                "Google Calendar events permission is missing or expired. Reconnect Google Calendar.",
-                status_code=exc.response.status_code,
-            ) from None
-        raise GoogleCalendarError(
-            "Google calendar events request failed",
-            status_code=exc.response.status_code,
-        ) from None
+        raise GoogleCalendarError.from_response(exc.response, "Google calendar events request failed") from None
     except (httpx.RequestError, ValidationError):
         raise GoogleCalendarError("Google calendar events request failed") from None
 

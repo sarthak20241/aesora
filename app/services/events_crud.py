@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import time
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import datetime
 from typing import Any
@@ -11,7 +12,7 @@ from uuid import UUID, uuid4
 import httpx
 from fastapi import HTTPException
 from pydantic import SecretStr, ValidationError
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.db import database_connection
 from app.repositories.events import (
@@ -23,10 +24,11 @@ from app.repositories.events import (
     upsert_single_google_event,
 )
 from app.repositories.outbound_operations import (
+    OutboundOperationRecord,
     complete_outbound_operation,
     create_outbound_operation,
     fail_outbound_operation,
-    get_outbound_operation_by_idempotency,
+    lock_outbound_operation_by_key,
     list_incomplete_outbound_operations,
     mark_outbound_operation_google_confirmed,
 )
@@ -59,6 +61,28 @@ def _request_hash(operation_type: str, target_id: UUID, body: dict[str, Any]) ->
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
+async def _replay_outbound_operation(
+    connection: AsyncConnection, user_id: UUID, key: str | None, request_hash: str
+) -> OutboundOperationRecord | None:
+    if key is None:
+        return None
+    operation = await lock_outbound_operation_by_key(connection, user_id=user_id, idempotency_key=key)
+    if operation is None:
+        return None
+    if operation.request_hash != request_hash:
+        raise HTTPException(status_code=409, detail="Idempotency-Key already used for a different request")
+    if operation.status == "completed":
+        return operation
+    if operation.status == "failed":
+        raise HTTPException(status_code=operation.response_status or 502, detail="The original operation failed")
+    raise HTTPException(status_code=409, detail="The original operation is still pending; retry shortly")
+
+
+async def _record_google_confirmation(engine: AsyncEngine | None, operation_id: UUID) -> None:
+    async with database_connection(commit=True, engine=engine) as connection:
+        await mark_outbound_operation_google_confirmed(connection, operation_id)
+
+
 def _google_event_url(google_calendar_id: str, google_event_id: str | None = None) -> str:
     encoded_cal = quote(google_calendar_id, safe="")
     if google_event_id is None:
@@ -83,7 +107,7 @@ def _build_create_payload(
     if request.location is not None:
         payload["location"] = request.location
 
-    tz = request.time_zone or default_time_zone
+    tz = request.time_zone or default_time_zone or "UTC"
     all_day = request.starts_on is not None
     if all_day:
         assert request.starts_on is not None and request.ends_on is not None
@@ -100,7 +124,7 @@ def _build_create_payload(
         payload["end"] = end_obj
 
     if request.recurrence is not None:
-        payload["recurrence"] = [request.recurrence.to_rrule(all_day=all_day)]
+        payload["recurrence"] = [request.recurrence.to_rrule(all_day=all_day, time_zone=tz)]
     return payload
 
 
@@ -120,7 +144,7 @@ def _build_patch_payload(
     if "location" in fields:
         payload["location"] = request.location
 
-    tz = request.time_zone or existing_event.time_zone or default_time_zone
+    tz = request.time_zone or existing_event.time_zone or default_time_zone or "UTC"
     if "starts_on" in fields or "ends_on" in fields:
         assert request.starts_on is not None and request.ends_on is not None
         payload["start"] = {"date": request.starts_on.isoformat(), "dateTime": None, "timeZone": None}
@@ -138,13 +162,24 @@ def _build_patch_payload(
         all_day = False
     else:
         all_day = existing_event.starts_on is not None
+        if "time_zone" in fields:
+            if all_day:
+                raise HTTPException(status_code=422, detail="All-day events use calendar dates")
+            assert existing_event.starts_at is not None and existing_event.ends_at is not None
+            tz = request.time_zone or default_time_zone or "UTC"
+            payload["start"] = {"dateTime": existing_event.starts_at.isoformat(), "timeZone": tz}
+            payload["end"] = {"dateTime": existing_event.ends_at.isoformat(), "timeZone": tz}
 
     if "recurrence" in fields:
         payload["recurrence"] = (
             []
             if request.recurrence is None
-            else [request.recurrence.to_rrule(all_day=all_day)]
+            else [request.recurrence.to_rrule(all_day=all_day, time_zone=tz)]
         )
+        if request.recurrence is not None and not all_day and "start" not in payload and not existing_event.time_zone:
+            assert existing_event.starts_at is not None and existing_event.ends_at is not None
+            payload["start"] = {"dateTime": existing_event.starts_at.isoformat(), "timeZone": tz}
+            payload["end"] = {"dateTime": existing_event.ends_at.isoformat(), "timeZone": tz}
     return payload
 
 
@@ -162,7 +197,7 @@ async def _fetch_google_event(
             return None
         response.raise_for_status()
         return GoogleCalendarEvent.model_validate_json(response.content)
-    except httpx.HTTPStatusError as exc:
+    except httpx.HTTPStatusError:
         raise HTTPException(status_code=502, detail="Google Calendar lookup failed") from None
     except (httpx.RequestError, ValidationError):
         raise HTTPException(status_code=502, detail="Google Calendar lookup failed") from None
@@ -320,7 +355,8 @@ async def _calendar_write_lease(
     calendar_connection_id: UUID, *, engine: AsyncEngine | None = None
 ):
     claim_id: UUID | None = None
-    for _ in range(5):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
         async with database_connection(commit=True, engine=engine) as connection:
             claim_id = await acquire_calendar_lease(connection, calendar_connection_id)
         if claim_id is not None:
@@ -399,6 +435,9 @@ async def create_event(
     )
 
     async with database_connection(commit=True, engine=engine) as connection:
+        replay = await _replay_outbound_operation(connection, user_id, idempotency_key, req_hash)
+        if replay is not None:
+            return EventResponse.model_validate(replay.response_body)
         creds = await get_owned_calendar_credentials(
             connection,
             user_id=user_id,
@@ -410,40 +449,22 @@ async def create_event(
         if not encrypted_refresh_token:
             raise HTTPException(status_code=400, detail="Google Calendar is not authorized")
 
-        operation_id: UUID | None = None
         google_event_id = uuid4().hex
-        if idempotency_key:
-            existing_op = await get_outbound_operation_by_idempotency(
-                connection, user_id=user_id, idempotency_key=idempotency_key
-            )
-            if existing_op is not None:
-                if existing_op.request_hash != req_hash:
-                    raise HTTPException(
-                        status_code=409,
-                        detail="Idempotency-Key already used for a different request",
-                    )
-                if existing_op.status == "completed" and existing_op.response_body is not None:
-                    return EventResponse.model_validate(existing_op.response_body)
-                if existing_op.status in ("pending", "google_confirmed"):
-                    operation_id = existing_op.id
-                    google_event_id = existing_op.google_event_id
-
         payload = _build_create_payload(
             request, google_event_id=google_event_id, default_time_zone=default_time_zone
         )
-        if operation_id is None:
-            operation_id = await create_outbound_operation(
-                connection,
-                user_id=user_id,
-                calendar_connection_id=request.calendar_connection_id,
-                operation_type="create",
-                idempotency_key=idempotency_key,
-                request_hash=req_hash,
-                target_event_id=None,
-                google_event_id=google_event_id,
-                expected_etag=None,
-                payload=payload,
-            )
+        operation_id = await create_outbound_operation(
+            connection,
+            user_id=user_id,
+            calendar_connection_id=request.calendar_connection_id,
+            operation_type="create",
+            idempotency_key=idempotency_key,
+            request_hash=req_hash,
+            target_event_id=None,
+            google_event_id=google_event_id,
+            expected_etag=None,
+            payload=payload,
+        )
 
     access_token = await refresh_google_access_token(encrypted_refresh_token)
     async with _calendar_write_lease(request.calendar_connection_id, engine=engine):
@@ -453,17 +474,16 @@ async def create_event(
                 google_event = await _google_insert_event(
                     http_client, access_token.access_token, google_calendar_id, payload
                 )
-            except Exception as exc:
-                detail = getattr(exc, "detail", str(exc))
-                status = getattr(exc, "status_code", 502)
-                async with database_connection(commit=True, engine=engine) as connection:
-                    await fail_outbound_operation(
-                        connection, operation_id, error_detail=str(detail), response_status=status
-                    )
+            except HTTPException as exc:
+                if exc.status_code == 400:
+                    async with database_connection(commit=True, engine=engine) as connection:
+                        await fail_outbound_operation(
+                            connection, operation_id, error_detail=str(exc.detail), response_status=400
+                        )
                 raise
 
+        await _record_google_confirmation(engine, operation_id)
         async with database_connection(commit=True, engine=engine) as connection:
-            await mark_outbound_operation_google_confirmed(connection, operation_id)
             saved = await upsert_single_google_event(
                 connection, request.calendar_connection_id, google_event
             )
@@ -493,18 +513,9 @@ async def update_event(
     )
 
     async with database_connection(commit=True, engine=engine) as connection:
-        if idempotency_key:
-            existing_op = await get_outbound_operation_by_idempotency(
-                connection, user_id=user_id, idempotency_key=idempotency_key
-            )
-            if existing_op is not None:
-                if existing_op.request_hash != req_hash:
-                    raise HTTPException(
-                        status_code=409,
-                        detail="Idempotency-Key already used for a different request",
-                    )
-                if existing_op.status == "completed" and existing_op.response_body is not None:
-                    return EventResponse.model_validate(existing_op.response_body)
+        replay = await _replay_outbound_operation(connection, user_id, idempotency_key, req_hash)
+        if replay is not None:
+            return EventResponse.model_validate(replay.response_body)
 
         row = await get_owned_event(connection, user_id=user_id, event_id=event_id)
         if row is None:
@@ -557,8 +568,8 @@ async def update_event(
                     )
                 raise
 
+        await _record_google_confirmation(engine, operation_id)
         async with database_connection(commit=True, engine=engine) as connection:
-            await mark_outbound_operation_google_confirmed(connection, operation_id)
             saved = await upsert_single_google_event(
                 connection, existing_event.calendar_connection_id, google_event
             )
@@ -583,18 +594,8 @@ async def delete_event(
     req_hash = _request_hash("delete", event_id, {})
 
     async with database_connection(commit=True, engine=engine) as connection:
-        if idempotency_key:
-            existing_op = await get_outbound_operation_by_idempotency(
-                connection, user_id=user_id, idempotency_key=idempotency_key
-            )
-            if existing_op is not None:
-                if existing_op.request_hash != req_hash:
-                    raise HTTPException(
-                        status_code=409,
-                        detail="Idempotency-Key already used for a different request",
-                    )
-                if existing_op.status == "completed":
-                    return
+        if await _replay_outbound_operation(connection, user_id, idempotency_key, req_hash) is not None:
+            return
 
         row = await get_owned_event(connection, user_id=user_id, event_id=event_id)
         if row is None:
@@ -631,8 +632,8 @@ async def delete_event(
                 engine=engine,
             )
 
+        await _record_google_confirmation(engine, operation_id)
         async with database_connection(commit=True, engine=engine) as connection:
-            await mark_outbound_operation_google_confirmed(connection, operation_id)
             await soft_delete_single_event(
                 connection,
                 calendar_connection_id=existing_event.calendar_connection_id,

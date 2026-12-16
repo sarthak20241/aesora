@@ -1,8 +1,9 @@
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timezone
 from typing import Literal
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class CalendarConnectionResponse(BaseModel):
@@ -28,7 +29,7 @@ class RecurrenceInput(BaseModel):
             raise ValueError("Provide either count or until, not both")
         return self
 
-    def to_rrule(self, *, all_day: bool) -> str:
+    def to_rrule(self, *, all_day: bool, time_zone: str = "UTC") -> str:
         parts = [f"FREQ={self.frequency}", f"INTERVAL={self.interval}"]
         if self.count is not None:
             parts.append(f"COUNT={self.count}")
@@ -40,17 +41,34 @@ class RecurrenceInput(BaseModel):
                 parts.append(f"UNTIL={until_date:%Y%m%d}")
             elif isinstance(self.until, datetime):
                 until_utc = (
-                    self.until.replace(tzinfo=timezone.utc)
+                    self.until.replace(tzinfo=ZoneInfo(time_zone)).astimezone(timezone.utc)
                     if self.until.tzinfo is None
                     else self.until.astimezone(timezone.utc)
                 )
                 parts.append(f"UNTIL={until_utc:%Y%m%dT%H%M%SZ}")
             else:
-                parts.append(f"UNTIL={self.until:%Y%m%d}T235959Z")
+                until_utc = datetime.combine(
+                    self.until, time(23, 59, 59), tzinfo=ZoneInfo(time_zone)
+                ).astimezone(timezone.utc)
+                parts.append(f"UNTIL={until_utc:%Y%m%dT%H%M%SZ}")
         return "RRULE:" + ";".join(parts)
 
 
-class EventCreateRequest(BaseModel):
+class EventTimeZoneInput(BaseModel):
+    time_zone: str | None = None
+
+    @field_validator("time_zone")
+    @classmethod
+    def validate_time_zone(cls, value: str | None) -> str | None:
+        if value is not None:
+            try:
+                ZoneInfo(value)
+            except (ValueError, ZoneInfoNotFoundError):
+                raise ValueError("time_zone must be a valid IANA time zone") from None
+        return value
+
+
+class EventCreateRequest(EventTimeZoneInput):
     calendar_connection_id: UUID
     title: str = Field(min_length=1)
     description: str | None = None
@@ -59,7 +77,6 @@ class EventCreateRequest(BaseModel):
     ends_at: datetime | None = None
     starts_on: date | None = None
     ends_on: date | None = None
-    time_zone: str | None = None
     recurrence: RecurrenceInput | None = None
 
     @model_validator(mode="after")
@@ -85,7 +102,7 @@ class EventCreateRequest(BaseModel):
         raise ValueError("Provide either starts_at/ends_at or starts_on/ends_on")
 
 
-class EventUpdateRequest(BaseModel):
+class EventUpdateRequest(EventTimeZoneInput):
     title: str | None = Field(default=None, min_length=1)
     description: str | None = None
     location: str | None = None
@@ -93,13 +110,13 @@ class EventUpdateRequest(BaseModel):
     ends_at: datetime | None = None
     starts_on: date | None = None
     ends_on: date | None = None
-    time_zone: str | None = None
     recurrence: RecurrenceInput | None = None
 
     @model_validator(mode="after")
     def validate_time_range(self) -> "EventUpdateRequest":
-        timed = self.starts_at is not None or self.ends_at is not None
-        all_day = self.starts_on is not None or self.ends_on is not None
+        fields = self.model_fields_set
+        timed = bool(fields & {"starts_at", "ends_at"})
+        all_day = bool(fields & {"starts_on", "ends_on"})
         if timed and all_day:
             raise ValueError("Provide either timed bounds or all-day bounds, not both")
         if timed:

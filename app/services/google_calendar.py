@@ -24,6 +24,20 @@ class GoogleCalendarError(RuntimeError):
         self.detail = detail
         self.status_code = status_code
 
+    @classmethod
+    def from_response(cls, response: httpx.Response, detail: str) -> "GoogleCalendarError":
+        status = response.status_code
+        if status == 403:
+            try:
+                reasons = {error["reason"] for error in response.json()["error"]["errors"]}
+            except (KeyError, TypeError, ValueError):
+                reasons = set()
+            if reasons & {"rateLimitExceeded", "userRateLimitExceeded", "quotaExceeded"}:
+                return cls("Google Calendar rate limit exceeded", status_code=429)
+        if status in (401, 403):
+            return cls("Google Calendar permission is missing or expired. Reconnect Google Calendar.", status_code=status)
+        return cls(detail, status_code=status)
+
 
 async def _fetch_calendar_list_page(
     client: httpx.AsyncClient,
@@ -40,15 +54,7 @@ async def _fetch_calendar_list_page(
         response.raise_for_status()
         return GoogleCalendarListPage.model_validate_json(response.content)
     except httpx.HTTPStatusError as exc:
-        if exc.response.status_code in (401, 403):
-            raise GoogleCalendarError(
-                "Google Calendar list permission is missing or expired. Reconnect Google Calendar.",
-                status_code=exc.response.status_code,
-            ) from None
-        raise GoogleCalendarError(
-            "Google calendar list request failed",
-            status_code=exc.response.status_code,
-        ) from None
+        raise GoogleCalendarError.from_response(exc.response, "Google calendar list request failed") from None
     except (httpx.RequestError, ValidationError):
         raise GoogleCalendarError("Google calendar list request failed") from None
 

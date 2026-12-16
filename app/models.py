@@ -46,9 +46,12 @@ class User(Base):
 
 class CalendarConnection(Base):
     __tablename__ = "calendar_connections"
+    __table_args__ = (
+        UniqueConstraint("user_id", "google_calendar_id", name="uq_calendar_connections_user_google_id"),
+    )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
-    google_calendar_id: Mapped[str] = mapped_column(String, unique=True)
+    google_calendar_id: Mapped[str] = mapped_column(String)
     user_id: Mapped[UUID] = mapped_column(
         ForeignKey("users.id", name="fk_calendar_connections_user_id"), index=True
     )

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
@@ -7,6 +8,7 @@ from uuid import UUID
 
 import psycopg
 from fastapi import HTTPException
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from sqlalchemy.orm import InstrumentedAttribute
 
@@ -145,6 +147,12 @@ async def process_one_discovery_job(
 async def process_one_calendar_sync_job(
     engine: AsyncEngine, *, lease_seconds: int = 60
 ) -> bool:
+    interval = timedelta(seconds=int(os.getenv(
+        "CALENDAR_RECONCILE_SECONDS", str(int(CALENDAR_RECONCILE_INTERVAL.total_seconds()))
+    )))
+    if interval <= timedelta(0):
+        raise ValueError("CALENDAR_RECONCILE_SECONDS must be positive")
+
     async def work(calendar_connection_id: UUID) -> Callable[[AsyncConnection], Awaitable[None]]:
         connection_id, _, events, next_sync_token, full_sync = (
             await prepare_calendar_events_sync(calendar_connection_id, engine=engine)
@@ -166,22 +174,25 @@ async def process_one_calendar_sync_job(
         job_name="calendar_sync",
         model=CalendarSyncJob,
         target_column=CalendarSyncJob.calendar_connection_id,
-        reconcile_interval=CALENDAR_RECONCILE_INTERVAL,
+        reconcile_interval=interval,
         lease_seconds=lease_seconds,
         work=work,
     )
 
 
-async def drain_due_jobs(engine: AsyncEngine, *, lease_seconds: int = 60) -> int:
+async def drain_due_jobs(
+    engine: AsyncEngine, *, lease_seconds: int = 60, stop_event: asyncio.Event | None = None
+) -> int:
     await recover_incomplete_outbound_operations(engine=engine)
     processed = 0
-    while True:
+    while stop_event is None or not stop_event.is_set():
         did_work = await process_one_discovery_job(engine, lease_seconds=lease_seconds)
         if not did_work:
             did_work = await process_one_calendar_sync_job(engine, lease_seconds=lease_seconds)
         if not did_work:
             return processed
         processed += 1
+    return processed
 
 
 async def _wait_for_wakeup(
@@ -227,7 +238,7 @@ async def run_worker(
                     logger.info("Sync worker listening on PostgreSQL channels")
 
                     while not shutdown.is_set():
-                        await drain_due_jobs(engine, lease_seconds=lease_seconds)
+                        await drain_due_jobs(engine, lease_seconds=lease_seconds, stop_event=shutdown)
                         if shutdown.is_set():
                             break
                         await ensure_watch_channels(engine=engine)
@@ -236,7 +247,7 @@ async def run_worker(
                                 connection, max_wait_seconds=max_wait_seconds
                             )
                         await _wait_for_wakeup(listen_conn, wait_seconds, shutdown)
-            except psycopg.OperationalError:
+            except (psycopg.OperationalError, OperationalError):
                 if shutdown.is_set():
                     break
                 logger.warning("Worker lost PostgreSQL connection; reconnecting in 2s")

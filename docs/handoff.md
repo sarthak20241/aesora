@@ -1,5 +1,7 @@
 # Aesora assignment handoff
 
+This is the historical handoff from the OAuth milestone. For the current project status and validation results, read the [README](../README.md) and [verification report](verification.md).
+
 ## Start here
 
 Open the existing local `aesora` folder in Antigravity and read this file and [the sync architecture](architecture.md). The private GitHub repo currently contains the initial commit, `c340abb`. The OAuth callback, token refresh, file reorganization, and these docs are local working-tree changes. Continue from the same folder so those edits come with you.

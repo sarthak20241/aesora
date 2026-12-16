@@ -51,9 +51,8 @@ async def upsert_calendar_connections(
     ]
     statement = insert(CalendarConnection).values(rows)
     upsert = statement.on_conflict_do_update(
-        index_elements=[CalendarConnection.google_calendar_id],
+        constraint="uq_calendar_connections_user_google_id",
         set_={
-            "user_id": statement.excluded.user_id,
             "title": statement.excluded.title,
             "time_zone": statement.excluded.time_zone,
             "is_primary": statement.excluded.is_primary,
